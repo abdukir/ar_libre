@@ -59,6 +59,36 @@ const char *arlink_version(void);
 // on this socket returned came off USB (the completion of its transfer, in
 // the kernel). 0 when not known: Artosyn's driver, or ARLINK_NOFAST.
 uint64_t arlink_socket_rx_ns(int sockfd);
+// bb_socket_read without the wait: what is queued (as much as fits), 0 at
+// once if nothing is, -1 on an error or for a socket without its own file
+// (ARLINK_NOFAST).
+int arlink_socket_read_now(int sockfd, void *buf, uint32_t len);
+// The socket's own file, to poll() for POLLIN together with other sockets
+// (one read for several waits); -1 if it has none. Data already read off it
+// but not yet returned does not show there: read with arlink_socket_read_now
+// until it gives 0 before waiting.
+int arlink_socket_poll_fd(int sockfd);
+// All of buf, in as many writes as it takes, sent back to back instead of each
+// after the reply to the one before (on SDIO ~0.4 ms sooner per piece). Returns
+// the bytes the chip took, in order from the start: len, or fewer if it
+// refused part (what follows that part may still have gone in); -1 if none.
+int arlink_socket_write_all(int sockfd, const void *buf, uint32_t len, int timeout_ms);
+// bb_socket_write until all of buf is in, but without waiting for the last
+// write's reply: returns once it is sent (len; less, or -1, if a write failed
+// or was refused). That reply is collected by the socket's next write or its
+// close, which wait for it first if need be; the chip's count of what it took
+// is what the next write follows. Earlier writes of buf each wait for their
+// reply (the chip's send queue is one write deep: a write sent sooner is
+// refused).
+int arlink_socket_write_nowait(int sockfd, const void *buf, uint32_t len, int timeout_ms);
+// Told, from the socket's own writing thread, of each write's reply as the
+// next write (or close) collects it: the bytes the write carried; the bytes
+// the chip took, or a negative status (the chip's refusal: -263 its send
+// queue was full, -264 the byte count did not match; or -ETIMEDOUT); and ns
+// from sending to the reply. For writes made through
+// arlink_socket_write_nowait, arlink_socket_write_all and bb_socket_write.
+typedef void (*arlink_write_cb)(int sockfd, uint32_t len, int32_t taken, uint64_t ns, void *user);
+int arlink_socket_on_write(int sockfd, arlink_write_cb cb, void *user);
 // Any request, sizes given rather than looked up: request_code is the wire
 // reqid (domain << 24 | sub-command), in/inlen its payload, the reply's
 // payload copied to out (up to outcap) and its length to *got. Returns the

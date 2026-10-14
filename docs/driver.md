@@ -125,6 +125,11 @@ libarlink attaches every socket it opens (`ARLINK_NOFAST=1` turns that off),
 so `bb_socket_read()` reads straight from the kernel, everything queued up to
 the buffer size, and `arlink_socket_rx_ns()` gives when the last of it
 arrived. The video then skips the library's reader thread and ring.
+`arlink_socket_read_now()` reads the same without waiting (0 when nothing is
+queued), and `arlink_socket_poll_fd()` gives the socket's file to `poll()`
+with others: a program that serves several sockets from one thread waits on
+all of them at once, instead of in turn with a timeout on each (a 1 ms wait
+on an empty socket held the video read up to 1 ms).
 
 Receive: 8 bulk IN transfers of 8 KB are kept queued from probe on, so the
 chip is always drained. Each completed transfer goes through a framer (header

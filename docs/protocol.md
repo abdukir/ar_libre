@@ -88,10 +88,18 @@ From `captures/settings.pcap` (menu changes, each reverted; markers in
 | Auto standby, EV, video mode | no chip command: application messages to the air unit (`fe a5 ...`), written to socket port 2. The daemon only carries them; the application speaks that protocol itself | observed |
 
 A socket write (`0x04`, op 1) payload is an 8-byte header - the running count
-of data bytes written to that socket so far (u32 LE), then four zero bytes -
-followed by the data. The chip answers
-twice: a 16-byte frame with `sta = -262`, then an empty-payload frame whose
-`sta` is the number of data bytes accepted. *Observed.*
+of data bytes the chip has taken on that socket since it was opened, u64 LE -
+followed by the data. A write the chip takes is answered twice: a 16-byte
+frame with `sta = -262`, then an empty-payload frame whose `sta` is the number
+of data bytes accepted. A write it refuses is answered once, with a 16-byte
+payload (the write's header, then the chip's own count, low 32 bits):
+`sta = -263` when the socket's send queue, one write deep, still holds the
+previous write - a write sent before the previous one's second reply can meet
+this - and `sta = -264` when the header is not the chip's count (every write
+after a refused one, until the header follows the chip's count again).
+Only the second reply of a taken write says the queue is free. A header kept
+as a u32 with four zero bytes is refused once 4 GiB have gone through the
+socket. *Observed; refusals read in the firmware.*
 
 ## Periodic traffic in steady state
 

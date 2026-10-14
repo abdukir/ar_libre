@@ -31,7 +31,8 @@
 //
 // Environment: ARLINK_DEV (device), ARLINK_DEBUG=1|2 (log; 2 adds the chip's
 // own log), ARLINK_CHIPLOG=<file> (the chip's log, rotated to <file>.1 at
-// 1 MB), ARLINK_NOFAST=1.
+// 1 MB), ARLINK_NOFAST=1, ARLINK_WRITE_MAX=<bytes> (a smaller largest socket
+// write, for tests).
 #define _GNU_SOURCE
 #include "arlink.h"
 
@@ -58,14 +59,29 @@ enum { SO_OPEN = 0, SO_WRITE = 1, SO_READ = 2, SO_CLOSE = 3 };
 #define REQ_INIT            0x0b000002u   // BB_INIT_REQ
 #define REQ_START           0x0b000000u   // BB_START_REQ
 #define SOCK_DATA_STA       0x12345678    // sta of a data frame
-#define WRITE_PENDING_STA   (-262)        // a write's first reply; the second carries the count
+// A write's replies (the chip's rpc_socket_write): -262 first when it takes
+// it, then the count; or one reply refusing it, -263 when the socket's send
+// queue (one write deep) is still full, -264 when the header is not the
+// chip's count of the socket's bytes (the reply then carries that count).
+#define WRITE_PENDING_STA   (-262)
+#define WRITE_FULL_STA      (-263)
+#define WRITE_COUNT_STA     (-264)
 #define DEFAULT_TIMEOUT_MS  3000
 #define MAX_EVENTS          16
-#define ARLINK_VERSION      "0.2"
+#define ARLINK_VERSION      "0.3"
 #define STAGE_SIZE          (32768 + 64)  // a socket file's record: arlink.ko's FRAME_MAX
 #define CHIPLOG_MAX         (1 << 20)
 
 static int debug, nofast;
+
+// The largest frame the stock air daemon sends over SDIO (twenty blocks), and
+// so the largest we send anywhere: the goggle's are far smaller anyway, and
+// on the air unit it applies through arlink.ko as much as through Artosyn's
+// driver.
+#define SDIO_FRAME_MAX 10240
+#define WRITE_MAX (SDIO_FRAME_MAX - 19 - 8)      // data bytes in one write
+static uint32_t write_max = WRITE_MAX;           // ARLINK_WRITE_MAX lowers it
+#define WRITE_WINDOW 8                           // writes of one call waiting for their replies
 
 // Artosyn's SDIO driver (the air unit) moves whole 512-byte blocks: each read
 // is one frame per block run, the rest of the last block stale bytes, and a
@@ -120,18 +136,23 @@ static uint8_t *rd_buf;                  // the reader's, freed once it is joine
 static pthread_mutex_t tx_lock = PTHREAD_MUTEX_INITIALIZER;
 
 // Requests waiting for their reply. A socket operation is also matched by
-// (op, slot, port), in case its reply comes back without the msgid.
+// (op, slot, port), in case its reply comes back without the msgid: to the
+// oldest one waiting, as the chip answers a socket's writes in order.
 #define MAX_PENDING 32
 struct pending {
     int used, done;
     uint32_t id, key;
+    uint64_t seq;                  // order sent in
     int is_write;
+    uint8_t wreply[16];            // a write's last reply: a refusal carries the chip's count
+    uint64_t done_ns;              // when the reply came
     int32_t sta;
     uint8_t *out;
     uint32_t cap, got;
 };
 static struct pending pend[MAX_PENDING];
 static uint32_t next_id = 1;
+static uint64_t next_seq;
 static pthread_mutex_t st_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t st_cond = PTHREAD_COND_INITIALIZER;
 static int hello_seen;
@@ -141,7 +162,7 @@ static int hello_seen;
 struct sock {
     int used;
     uint8_t slot, port;
-    uint32_t written;              // data bytes written so far: the write header
+    uint64_t written;              // data bytes written so far: the write header
     uint8_t *ring;
     uint32_t cap, head, count;
     unsigned long long dropped;
@@ -154,6 +175,14 @@ struct sock {
     uint64_t rx_ns;                // when the data last returned arrived
     uint64_t stage_rx_ns;          // when the frame in the stage arrived
     pthread_mutex_t rd;            // held by the reader of the socket file
+    // The writes of the last arlink_socket_write_nowait, their replies not
+    // yet collected (the writer's own, no lock): slots in pend[], where each
+    // starts in the batch, its length, when it was sent.
+    struct wr { int i; uint32_t at, len; uint64_t sent_ns; } batch[WRITE_WINDOW];
+    int nbatch;
+    uint64_t batch_base;
+    arlink_write_cb wcb;
+    void *wuser;
 };
 static struct sock socks[MAX_SOCKETS];
 
@@ -245,6 +274,12 @@ static uint32_t sock_key(uint32_t op, uint32_t slot, uint32_t port) {
     return op << 16 | (slot & 0xff) << 8 | (port & 0xff);
 }
 
+static uint64_t mono_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
 // A reply: complete the request it answers - by msgid, else by (op, slot,
 // port). The chip does not always echo a socket request's msgid (a write is
 // answered twice, and not both replies carry it), so a reply whose msgid
@@ -259,7 +294,8 @@ static void complete(uint32_t msgid, uint32_t key, int32_t sta, const uint8_t *p
             if (pend[i].used && !pend[i].done && pend[i].id == msgid) { q = &pend[i]; break; }
     if (!q && key)
         for (int i = 0; i < MAX_PENDING; i++)
-            if (pend[i].used && !pend[i].done && pend[i].key == key) { q = &pend[i]; break; }
+            if (pend[i].used && !pend[i].done && pend[i].key == key && (!q || pend[i].seq < q->seq))
+                q = &pend[i];
     // A write is answered twice; only the second reply carries the count.
     if (q && !(q->is_write && sta == WRITE_PENDING_STA)) {
         q->sta = sta;
@@ -268,6 +304,11 @@ static void complete(uint32_t msgid, uint32_t key, int32_t sta, const uint8_t *p
             q->got = n < q->cap ? n : q->cap;
             memcpy(q->out, p, q->got);
         }
+        if (q->is_write) {
+            memset(q->wreply, 0, sizeof q->wreply);
+            memcpy(q->wreply, p, n < sizeof q->wreply ? n : sizeof q->wreply);
+        }
+        q->done_ns = mono_ns();
         q->done = 1;
         pthread_cond_broadcast(&st_cond);
     }
@@ -421,43 +462,80 @@ static void *heartbeat(void *arg) {
     return NULL;
 }
 
+static void deadline_in(struct timespec *dl, int timeout_ms) {
+    if (timeout_ms <= 0) timeout_ms = DEFAULT_TIMEOUT_MS;
+    clock_gettime(CLOCK_REALTIME, dl);
+    dl->tv_sec += timeout_ms / 1000;
+    dl->tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (dl->tv_nsec >= 1000000000L) { dl->tv_sec++; dl->tv_nsec -= 1000000000L; }
+}
+
+// Send a request without waiting for its reply. Returns its slot in pend[],
+// for request_wait(), or a negative errno.
+static int request_send(uint32_t reqid, const void *in, uint32_t inlen, void *out, uint32_t cap,
+                        uint32_t key, int is_write) {
+    if (devfd < 0 || gone()) return -ENODEV;
+    pthread_mutex_lock(&st_lock);
+    int i = 0;
+    while (i < MAX_PENDING && pend[i].used) i++;
+    if (i == MAX_PENDING) { pthread_mutex_unlock(&st_lock); return -EBUSY; }
+    if (++next_id == 0) next_id = 1;
+    pend[i] = (struct pending){ .used = 1, .id = next_id, .key = key, .seq = ++next_seq,
+                                .is_write = is_write, .out = out, .cap = cap };
+    uint32_t id = pend[i].id;
+    pthread_mutex_unlock(&st_lock);
+
+    int r = send_frame(reqid, id, in, inlen);
+    if (r) {
+        pthread_mutex_lock(&st_lock);
+        pend[i].used = 0;
+        pthread_mutex_unlock(&st_lock);
+        LOG("request %08x: %s\n", reqid, strerror(-r));
+        return r;
+    }
+    return i;
+}
+
+// Wait for the reply to what request_send() sent, until *dl, keeping its
+// slot (request_release() frees it). Returns 0 with the reply's status in
+// *sta, or a negative errno when nothing came back in time.
+static int request_wait_keep(int i, const struct timespec *dl, int32_t *sta) {
+    struct pending *q = &pend[i];
+    int r = 0;
+    pthread_mutex_lock(&st_lock);
+    while (!q->done && !gone())
+        if (pthread_cond_timedwait(&st_cond, &st_lock, dl) == ETIMEDOUT) break;
+    if (!q->done) r = gone() ? -ENODEV : -ETIMEDOUT;
+    if (r == 0 && sta) *sta = q->sta;
+    uint32_t id = q->id;
+    pthread_mutex_unlock(&st_lock);
+    if (r) LOG("request %u: %s\n", id, strerror(-r));
+    return r;
+}
+
+static void request_release(int i) {
+    pthread_mutex_lock(&st_lock);
+    pend[i].used = 0;
+    pthread_mutex_unlock(&st_lock);
+}
+
+// request_wait_keep(), the reply's length too, and the slot freed.
+static int request_wait(int i, const struct timespec *dl, int32_t *sta, uint32_t *got) {
+    int r = request_wait_keep(i, dl, sta);
+    if (r == 0 && got) *got = pend[i].got;
+    request_release(i);
+    return r;
+}
+
 // Send a request and wait for its reply. Returns 0 with the reply's status in
 // *sta, or a negative errno when nothing came back in time.
 static int request(uint32_t reqid, const void *in, uint32_t inlen, void *out, uint32_t cap,
                    int timeout_ms, uint32_t key, int is_write, int32_t *sta, uint32_t *got) {
-    if (devfd < 0 || gone()) return -ENODEV;
-    if (timeout_ms <= 0) timeout_ms = DEFAULT_TIMEOUT_MS;
-    pthread_mutex_lock(&st_lock);
-    struct pending *q = NULL;
-    for (int i = 0; i < MAX_PENDING; i++)
-        if (!pend[i].used) { q = &pend[i]; break; }
-    if (!q) { pthread_mutex_unlock(&st_lock); return -EBUSY; }
-    if (++next_id == 0) next_id = 1;
-    *q = (struct pending){ .used = 1, .id = next_id, .key = key, .is_write = is_write,
-                           .out = out, .cap = cap };
-    uint32_t id = q->id;
-    pthread_mutex_unlock(&st_lock);
-
-    int r = send_frame(reqid, id, in, inlen);
-
+    int i = request_send(reqid, in, inlen, out, cap, key, is_write);
+    if (i < 0) return i;
     struct timespec dl;
-    clock_gettime(CLOCK_REALTIME, &dl);
-    dl.tv_sec += timeout_ms / 1000;
-    dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
-    if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
-    pthread_mutex_lock(&st_lock);
-    while (r == 0 && !q->done && !gone())
-        if (pthread_cond_timedwait(&st_cond, &st_lock, &dl) == ETIMEDOUT) break;
-    if (r == 0 && !q->done) r = -ETIMEDOUT;
-    if (r && gone()) r = -ENODEV;
-    if (r == 0) {
-        if (sta) *sta = q->sta;
-        if (got) *got = q->got;
-    }
-    q->used = 0;
-    pthread_mutex_unlock(&st_lock);
-    if (r) LOG("request %08x: %s\n", reqid, strerror(-r));
-    return r;
+    deadline_in(&dl, timeout_ms);
+    return request_wait(i, &dl, sta, got);
 }
 
 // ---- the API --------------------------------------------------------------------
@@ -491,6 +569,8 @@ API int bb_host_connect(bb_host_t **phost, const char *addr, int port) {
     const char *d = getenv("ARLINK_DEBUG");
     debug = d ? atoi(d) : 0;
     nofast = getenv("ARLINK_NOFAST") != NULL;
+    const char *wm = getenv("ARLINK_WRITE_MAX");
+    write_max = wm && atoi(wm) >= 512 && atoi(wm) < WRITE_MAX ? (uint32_t)atoi(wm) : WRITE_MAX;
     chiplog_path = getenv("ARLINK_CHIPLOG");
     if (chiplog_path && chiplog_fd < 0) chiplog_open();
     if (devfd >= 0) { *phost = &the_host; return 0; }
@@ -765,7 +845,8 @@ static int sock_next_frame(struct sock *s) {
 // From the socket's own file: everything queued, as much as fits, like the
 // ring (and Artosyn's library) - a caller that does other work between reads
 // would fall behind a frame at a time. rx_ns is when the last of it arrived.
-static int sock_read_file(struct sock *s, void *buf, uint32_t len, int timeout_ms) {
+// nowait: 0 at once when nothing is queued, instead of waiting.
+static int sock_read_file(struct sock *s, void *buf, uint32_t len, int timeout_ms, int nowait) {
     pthread_mutex_lock(&s->rd);
     if (!__atomic_load_n(&s->used, __ATOMIC_ACQUIRE) || s->sfd < 0) {
         pthread_mutex_unlock(&s->rd);
@@ -773,12 +854,13 @@ static int sock_read_file(struct sock *s, void *buf, uint32_t len, int timeout_m
     }
     uint32_t total = 0;
     uint64_t t0 = 0;
+    int err = 0;
     while (total < len) {
         if (s->stage_len == 0) {
             int r = sock_next_frame(s);
-            if (r < 0) break;
+            if (r < 0) { err = 1; break; }
             if (r == 0) {
-                if (total) break;               // all that was queued
+                if (total || nowait) break;     // all that was queued
                 // Nothing yet: wait, in short slices so that a close (which
                 // takes rd) is not held up.
                 if (!t0) t0 = mono_ms();
@@ -806,13 +888,13 @@ static int sock_read_file(struct sock *s, void *buf, uint32_t len, int timeout_m
         s->rx_ns = s->stage_rx_ns;
     }
     pthread_mutex_unlock(&s->rd);
-    return total ? (int)total : -1;
+    return total ? (int)total : (nowait && !err) ? 0 : -1;
 }
 
 API int bb_socket_read(int sockfd, void *buf, uint32_t len, int timeout_ms) {
     if (sockfd < 0 || sockfd >= MAX_SOCKETS || !socks[sockfd].used || gone()) return -1;
     struct sock *s = &socks[sockfd];
-    if (s->sfd >= 0) return sock_read_file(s, buf, len, timeout_ms);
+    if (s->sfd >= 0) return sock_read_file(s, buf, len, timeout_ms, 0);
     pthread_mutex_lock(&s->m);
     if (s->count == 0) {
         if (timeout_ms <= 0) {
@@ -839,11 +921,88 @@ API int bb_socket_read(int sockfd, void *buf, uint32_t len, int timeout_ms) {
     return n ? (int)n : -1;                      // -1: nothing came in time
 }
 
-// The largest frame the stock air daemon sends over SDIO (twenty blocks), and
-// so the largest we send anywhere: the goggle's are far smaller anyway, and
-// on the air unit it applies through arlink.ko as much as through Artosyn's
-// driver.
-#define SDIO_FRAME_MAX 10240
+// Send one write of len (<= WRITE_MAX) data bytes, header off (the data bytes
+// written to the socket before these, 64 bits), without waiting for the reply.
+static int write_send(struct sock *s, uint64_t off, const void *buf, uint32_t len) {
+    uint8_t *p = malloc(8 + len);
+    if (!p) return -ENOMEM;
+    for (int k = 0; k < 8; k++) p[k] = (uint8_t)(off >> (8 * k));
+    memcpy(p + 8, buf, len);
+    uint32_t key = sock_key(SO_WRITE, s->slot, s->port);
+    int i = request_send((uint32_t)DOM_SOCKET << 24 | key, p, 8 + len, NULL, 0, key, 1);
+    free(p);
+    return i;
+}
+
+// Up to len bytes of buf as writes back to back, as the socket's batch (it has
+// none waiting): returns the bytes handed over, in at most WRITE_WINDOW writes.
+static uint32_t batch_send(struct sock *s, const uint8_t *buf, uint32_t len) {
+    uint32_t sent = 0;
+    s->batch_base = s->written;
+    s->nbatch = 0;
+    while (sent < len && s->nbatch < WRITE_WINDOW) {
+        uint32_t c = len - sent < write_max ? len - sent : write_max;
+        uint64_t t = mono_ns();
+        int i = write_send(s, s->batch_base + sent, buf + sent, c);
+        if (i < 0) break;
+        s->batch[s->nbatch++] = (struct wr){ i, sent, c, t };
+        sent += c;
+    }
+    return sent;
+}
+
+// The replies to the socket's batch, oldest first, each told to its write
+// callback. The socket's count of written bytes is then the chip's: what it
+// took of the batch in order - a write it refuses (its one-deep send queue
+// still full) makes it refuse the ones sent behind it too (their headers are
+// past its count) - or the count a refusal says it has. Returns the bytes of
+// the batch it took in order.
+static uint32_t batch_collect(int sockfd, const struct timespec *dl) {
+    struct sock *s = &socks[sockfd];
+    uint32_t took = 0;
+    int failed = 0, told = 0;
+    uint64_t chip = 0;
+    for (int k = 0; k < s->nbatch; k++) {
+        struct wr *b = &s->batch[k];
+        struct pending *q = &pend[b->i];
+        int32_t sta = 0;
+        int r = request_wait_keep(b->i, dl, &sta);
+        if (r == 0 && sta == WRITE_COUNT_STA) {
+            // The chip's count, the low 32 bits of it, next to this write's header.
+            uint64_t hdr = s->batch_base + b->at;
+            uint32_t lo = (uint32_t)q->wreply[8] | (uint32_t)q->wreply[9] << 8 |
+                          (uint32_t)q->wreply[10] << 16 | (uint32_t)q->wreply[11] << 24;
+            chip = (hdr & ~0xffffffffull) | lo;
+            if (chip > hdr + 0x80000000ull) chip -= 0x100000000ull;
+            else if (chip + 0x80000000ull < hdr) chip += 0x100000000ull;
+            told = 1;
+        }
+        if (!failed && b->at == took && r == 0 && sta > 0) {
+            took += (uint32_t)sta < b->len ? (uint32_t)sta : b->len;
+            if ((uint32_t)sta < b->len) failed = 1;
+        } else {
+            failed = 1;
+        }
+        uint64_t done_ns = q->done_ns;
+        request_release(b->i);
+        if (s->wcb) s->wcb(sockfd, b->len, r ? r : sta, r ? 0 : done_ns - b->sent_ns, s->wuser);
+    }
+    uint32_t sent = s->nbatch ? s->batch[s->nbatch - 1].at + s->batch[s->nbatch - 1].len : 0;
+    if (took < sent)
+        LOG("socket %d: %u of %u bytes taken%s\n", sockfd, took, sent,
+            told ? ", the chip's count taken over" : "");
+    s->written = told ? chip : s->batch_base + took;
+    s->nbatch = 0;
+    return took;
+}
+
+// A batch not collected yet goes first: its writes are older.
+static void batch_flush(int sockfd, int timeout_ms) {
+    if (!socks[sockfd].nbatch) return;
+    struct timespec dl;
+    deadline_in(&dl, timeout_ms);
+    batch_collect(sockfd, &dl);
+}
 
 API int bb_socket_write(int sockfd, const void *buf, uint32_t len, int timeout_ms) {
     if (sockfd < 0 || sockfd >= MAX_SOCKETS || !socks[sockfd].used) return -1;
@@ -851,25 +1010,80 @@ API int bb_socket_write(int sockfd, const void *buf, uint32_t len, int timeout_m
     // One write is one frame of at most SDIO_FRAME_MAX, as the stock air
     // daemon sends them; the rest is the caller's to write again, as with any
     // write the chip takes only part of.
-    if (len > SDIO_FRAME_MAX - 19 - 8) len = SDIO_FRAME_MAX - 19 - 8;
-    uint8_t *p = malloc(8 + len);
-    if (!p) return -1;
-    uint32_t off = s->written;                   // the header: data bytes before this write
-    memcpy(p, &off, 4);
-    memset(p + 4, 0, 4);
-    memcpy(p + 8, buf, len);
-    int32_t sta = 0;
-    uint32_t key = sock_key(SO_WRITE, s->slot, s->port);
-    int r = request((uint32_t)DOM_SOCKET << 24 | key, p, 8 + len, NULL, 0, timeout_ms, key, 1, &sta, NULL);
-    free(p);
-    if (r) return -1;
-    if (sta > 0) s->written = off + (uint32_t)sta;   // what the chip took, not what was offered
-    return sta;                                  // the bytes the chip took
+    batch_flush(sockfd, timeout_ms);
+    struct timespec dl;
+    deadline_in(&dl, timeout_ms);
+    if (!batch_send(s, buf, len < write_max ? len : write_max)) return -1;
+    uint32_t took = batch_collect(sockfd, &dl);
+    return took ? (int)took : -1;                // the bytes the chip took
+}
+
+// All of buf, in writes sent back to back: each goes as soon as the bus takes
+// it, not after the reply to the one before. The chip answers a write as soon
+// as it has queued it, but that answer still has to come back up to here: on
+// the air unit's SDIO a bb_socket_write() loop started the next piece of a
+// buffer ~1.1 ms (p90 1.8) after the last, back to back 0.7 (p90 1.0), most of
+// it the piece's own transfer and the chip's next grant of room (measured
+// 2026-10-13). The replies are collected afterwards, the oldest first. A write
+// that reaches the chip before it has taken the one before off its send queue
+// (one write deep) is refused, and the ones behind it with it: those are sent
+// again, from the chip's count.
+API int arlink_socket_write_all(int sockfd, const void *buf, uint32_t len, int timeout_ms) {
+    if (sockfd < 0 || sockfd >= MAX_SOCKETS || !socks[sockfd].used) return -1;
+    struct sock *s = &socks[sockfd];
+    const uint8_t *p = buf;
+    batch_flush(sockfd, timeout_ms);
+    struct timespec dl;
+    deadline_in(&dl, timeout_ms);
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t sent = batch_send(s, p + done, len - done);
+        uint32_t took = sent ? batch_collect(sockfd, &dl) : 0;
+        done += took;
+        if (!took || took < sent) break;
+    }
+    return done ? (int)done : -1;
+}
+
+// bb_socket_write until all of buf is in, without waiting for the last
+// write's reply: the socket's next write (or its close) collects it, waiting
+// for it first if it has not come yet - a slice later it always has. Each
+// earlier write of buf waits for its reply before the next goes: only that
+// reply says the chip has taken the write off its send queue, which is one
+// write deep, and a write that comes sooner is refused.
+API int arlink_socket_write_nowait(int sockfd, const void *buf, uint32_t len, int timeout_ms) {
+    if (sockfd < 0 || sockfd >= MAX_SOCKETS || !socks[sockfd].used) return -1;
+    struct sock *s = &socks[sockfd];
+    const uint8_t *p = buf;
+    batch_flush(sockfd, timeout_ms);
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t c = len - done < write_max ? len - done : write_max;
+        if (!batch_send(s, p + done, c)) break;
+        if (done + c == len) {                   // the last: its reply is the next write's to collect
+            done = len;
+            break;
+        }
+        struct timespec dl;
+        deadline_in(&dl, timeout_ms);
+        uint32_t took = batch_collect(sockfd, &dl);
+        done += took;
+        if (took < c) break;
+    }
+    return done ? (int)done : -1;
+}
+
+API int arlink_socket_on_write(int sockfd, arlink_write_cb cb, void *user) {
+    if (sockfd < 0 || sockfd >= MAX_SOCKETS || !socks[sockfd].used) return -1;
+    socks[sockfd].wcb = cb;
+    socks[sockfd].wuser = user;
+    return 0;
 }
 
 API int bb_socket_close(int sockfd) {
     if (sockfd < 0 || sockfd >= MAX_SOCKETS || !socks[sockfd].used) return -1;
     struct sock *s = &socks[sockfd];
+    batch_flush(sockfd, 200);                    // replies still due: their slots back
     uint32_t key = sock_key(SO_CLOSE, s->slot, s->port);
     int32_t sta = 0;
     request((uint32_t)DOM_SOCKET << 24 | key, NULL, 0, NULL, 0, 1000, key, 0, &sta, NULL);
@@ -928,4 +1142,15 @@ API uint64_t arlink_socket_rx_ns(int sockfd) {
     if (sockfd < 0 || sockfd >= MAX_SOCKETS || !socks[sockfd].used || socks[sockfd].sfd < 0)
         return 0;
     return socks[sockfd].rx_ns;
+}
+
+API int arlink_socket_read_now(int sockfd, void *buf, uint32_t len) {
+    if (sockfd < 0 || sockfd >= MAX_SOCKETS || !socks[sockfd].used || socks[sockfd].sfd < 0 || gone())
+        return -1;
+    return sock_read_file(&socks[sockfd], buf, len, 0, 1);
+}
+
+API int arlink_socket_poll_fd(int sockfd) {
+    if (sockfd < 0 || sockfd >= MAX_SOCKETS || !socks[sockfd].used) return -1;
+    return socks[sockfd].sfd;
 }
