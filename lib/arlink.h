@@ -87,6 +87,7 @@ int arlink_socket_write_nowait(int sockfd, const void *buf, uint32_t len, int ti
 // queue was full, -264 the byte count did not match; or -ETIMEDOUT); and ns
 // from sending to the reply. For writes made through
 // arlink_socket_write_nowait, arlink_socket_write_all and bb_socket_write.
+// Called with the socket's write lock held: it must not write that socket.
 typedef void (*arlink_write_cb)(int sockfd, uint32_t len, int32_t taken, uint64_t ns, void *user);
 int arlink_socket_on_write(int sockfd, arlink_write_cb cb, void *user);
 // Any request, sizes given rather than looked up: request_code is the wire

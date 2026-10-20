@@ -176,11 +176,17 @@ struct sock {
     uint64_t stage_rx_ns;          // when the frame in the stage arrived
     pthread_mutex_t rd;            // held by the reader of the socket file
     // The writes of the last arlink_socket_write_nowait, their replies not
-    // yet collected (the writer's own, no lock): slots in pend[], where each
-    // starts in the batch, its length, when it was sent.
+    // yet collected: slots in pend[], where each starts in the batch, its
+    // length, when it was sent. Under wm, with written and batch_base: a
+    // socket may be written from more than one thread (kestrel-gnd writes
+    // the control socket from its video and stats threads).
+    pthread_mutex_t wm;
     struct wr { int i; uint32_t at, len; uint64_t sent_ns; } batch[WRITE_WINDOW];
     int nbatch;
     uint64_t batch_base;
+    // The count a refusal last had us take over: a write at it refused again
+    // means the 32-bit count was read into the wrong 4 GiB window.
+    uint64_t resync_hdr;
     arlink_write_cb wcb;
     void *wuser;
 };
@@ -744,6 +750,8 @@ API int bb_socket_open(bb_dev_handle_t *dev, int slot, uint32_t port, uint32_t f
     pthread_mutex_init(&s->m, NULL);
     pthread_cond_init(&s->c, NULL);
     pthread_mutex_init(&s->rd, NULL);
+    pthread_mutex_init(&s->wm, NULL);
+    s->resync_hdr = UINT64_MAX;
     // The socket's own file on arlink.ko, attached before the open so that
     // none of its data goes the other way. Anything else: the ring.
     if (!nofast) {
@@ -975,6 +983,19 @@ static uint32_t batch_collect(int sockfd, const struct timespec *dl) {
             chip = (hdr & ~0xffffffffull) | lo;
             if (chip > hdr + 0x80000000ull) chip -= 0x100000000ull;
             else if (chip + 0x80000000ull < hdr) chip += 0x100000000ull;
+            // The nearest 4 GiB window is the right one while the count only
+            // drifts. A write at the count a refusal gave us, refused again
+            // with the same low bits, says it was not: the chip's count
+            // started over (its socket reset, say) while ours was past 2 GiB,
+            // and the window below is the one - the low bits as they are.
+            // Without this the same wrong count came back on every refusal
+            // and the socket never wrote again.
+            if (hdr == s->resync_hdr && chip != lo) {
+                LOG("socket %d: the chip's count %u refused our %llu again: taken as %u\n",
+                    sockfd, lo, (unsigned long long)hdr, lo);
+                chip = lo;
+            }
+            s->resync_hdr = chip;
             told = 1;
         }
         if (!failed && b->at == took && r == 0 && sta > 0) {
@@ -1007,14 +1028,15 @@ static void batch_flush(int sockfd, int timeout_ms) {
 API int bb_socket_write(int sockfd, const void *buf, uint32_t len, int timeout_ms) {
     if (sockfd < 0 || sockfd >= MAX_SOCKETS || !socks[sockfd].used) return -1;
     struct sock *s = &socks[sockfd];
+    pthread_mutex_lock(&s->wm);
     // One write is one frame of at most SDIO_FRAME_MAX, as the stock air
     // daemon sends them; the rest is the caller's to write again, as with any
     // write the chip takes only part of.
     batch_flush(sockfd, timeout_ms);
     struct timespec dl;
     deadline_in(&dl, timeout_ms);
-    if (!batch_send(s, buf, len < write_max ? len : write_max)) return -1;
-    uint32_t took = batch_collect(sockfd, &dl);
+    uint32_t took = batch_send(s, buf, len < write_max ? len : write_max) ? batch_collect(sockfd, &dl) : 0;
+    pthread_mutex_unlock(&s->wm);
     return took ? (int)took : -1;                // the bytes the chip took
 }
 
@@ -1032,6 +1054,7 @@ API int arlink_socket_write_all(int sockfd, const void *buf, uint32_t len, int t
     if (sockfd < 0 || sockfd >= MAX_SOCKETS || !socks[sockfd].used) return -1;
     struct sock *s = &socks[sockfd];
     const uint8_t *p = buf;
+    pthread_mutex_lock(&s->wm);
     batch_flush(sockfd, timeout_ms);
     struct timespec dl;
     deadline_in(&dl, timeout_ms);
@@ -1042,6 +1065,7 @@ API int arlink_socket_write_all(int sockfd, const void *buf, uint32_t len, int t
         done += took;
         if (!took || took < sent) break;
     }
+    pthread_mutex_unlock(&s->wm);
     return done ? (int)done : -1;
 }
 
@@ -1055,6 +1079,7 @@ API int arlink_socket_write_nowait(int sockfd, const void *buf, uint32_t len, in
     if (sockfd < 0 || sockfd >= MAX_SOCKETS || !socks[sockfd].used) return -1;
     struct sock *s = &socks[sockfd];
     const uint8_t *p = buf;
+    pthread_mutex_lock(&s->wm);
     batch_flush(sockfd, timeout_ms);
     uint32_t done = 0;
     while (done < len) {
@@ -1070,6 +1095,7 @@ API int arlink_socket_write_nowait(int sockfd, const void *buf, uint32_t len, in
         done += took;
         if (took < c) break;
     }
+    pthread_mutex_unlock(&s->wm);
     return done ? (int)done : -1;
 }
 
@@ -1083,7 +1109,9 @@ API int arlink_socket_on_write(int sockfd, arlink_write_cb cb, void *user) {
 API int bb_socket_close(int sockfd) {
     if (sockfd < 0 || sockfd >= MAX_SOCKETS || !socks[sockfd].used) return -1;
     struct sock *s = &socks[sockfd];
+    pthread_mutex_lock(&s->wm);
     batch_flush(sockfd, 200);                    // replies still due: their slots back
+    pthread_mutex_unlock(&s->wm);
     uint32_t key = sock_key(SO_CLOSE, s->slot, s->port);
     int32_t sta = 0;
     request((uint32_t)DOM_SOCKET << 24 | key, NULL, 0, NULL, 0, 1000, key, 0, &sta, NULL);
