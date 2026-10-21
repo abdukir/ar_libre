@@ -187,6 +187,9 @@ struct sock {
     // The count a refusal last had us take over: a write at it refused again
     // means the 32-bit count was read into the wrong 4 GiB window.
     uint64_t resync_hdr;
+    // The frame a write is built in (write_send()), frame_len(8 + WRITE_MAX)
+    // bytes: from the open to the close, used and freed under wm.
+    uint8_t *wframe;
     arlink_write_cb wcb;
     void *wuser;
 };
@@ -243,12 +246,19 @@ static void device_gone(const char *why) {
 }
 
 // ---- framing --------------------------------------------------------------------
-static int send_frame(uint32_t reqid, uint32_t msgid, const void *p, uint32_t n) {
-    uint8_t stackbuf[2048];
+// A frame: 18 bytes of header, the n payload bytes at buf + 18, 0xBB; on SDIO
+// padded to whole blocks. Its length on the wire, so the room it needs.
+static uint32_t frame_len(uint32_t n) {
     uint32_t len = n + 19;
     if (sdio_block && len > sdio_block) len = (len + sdio_block - 1) / sdio_block * sdio_block;
-    uint8_t *buf = len <= sizeof stackbuf ? stackbuf : malloc(len);
-    if (!buf) return -ENOMEM;
+    return len;
+}
+
+// Send the frame in buf (frame_len(n) bytes of room), its n payload bytes
+// already at buf + 18: the header, the end and the padding go round them.
+// buf is the caller's again when this returns.
+static int frame_send(uint8_t *buf, uint32_t reqid, uint32_t msgid, uint32_t n) {
+    uint32_t len = frame_len(n);
     if (len > n + 19) memset(buf + n + 19, 0, len - (n + 19));
     buf[0] = 0xAA;
     buf[1] = n; buf[2] = n >> 8; buf[3] = n >> 16; buf[4] = n >> 24;
@@ -258,7 +268,6 @@ static int send_frame(uint32_t reqid, uint32_t msgid, const void *p, uint32_t n)
     uint8_t x = 0xFF;
     for (int i = 0; i < 17; i++) x ^= buf[i];
     buf[17] = x;
-    if (n) memcpy(buf + 18, p, n);
     buf[18 + n] = 0xBB;
     // One write, one frame, on every driver.
     pthread_mutex_lock(&tx_lock);
@@ -267,13 +276,25 @@ static int send_frame(uint32_t reqid, uint32_t msgid, const void *p, uint32_t n)
     while (w < 0 && errno == EINTR);
     int err = errno;
     pthread_mutex_unlock(&tx_lock);
-    if (buf != stackbuf) free(buf);
     if (w != (ssize_t)len) {
         LOG("write of %u bytes failed: %s\n", len, w < 0 ? strerror(err) : "short");
         if (w < 0 && devfd >= 0 && err == ENODEV) device_gone(strerror(err));
         return -EIO;
     }
     return 0;
+}
+
+// The payload p framed in a buffer of our own: on the stack for the small
+// frames of control requests, the heap for the rest.
+static int send_frame(uint32_t reqid, uint32_t msgid, const void *p, uint32_t n) {
+    uint8_t stackbuf[2048];
+    uint32_t len = frame_len(n);
+    uint8_t *buf = len <= sizeof stackbuf ? stackbuf : malloc(len);
+    if (!buf) return -ENOMEM;
+    if (n) memcpy(buf + 18, p, n);
+    int r = frame_send(buf, reqid, msgid, n);
+    if (buf != stackbuf) free(buf);
+    return r;
 }
 
 static uint32_t sock_key(uint32_t op, uint32_t slot, uint32_t port) {
@@ -477,9 +498,11 @@ static void deadline_in(struct timespec *dl, int timeout_ms) {
 }
 
 // Send a request without waiting for its reply. Returns its slot in pend[],
-// for request_wait(), or a negative errno.
-static int request_send(uint32_t reqid, const void *in, uint32_t inlen, void *out, uint32_t cap,
-                        uint32_t key, int is_write) {
+// for request_wait(), or a negative errno. With frame, the inlen payload
+// bytes are already at frame + 18 (in is then unused) and the frame is built
+// round them there: the caller's buffer, only until this returns.
+static int request_post(uint32_t reqid, const void *in, uint32_t inlen, uint8_t *frame,
+                        void *out, uint32_t cap, uint32_t key, int is_write) {
     if (devfd < 0 || gone()) return -ENODEV;
     pthread_mutex_lock(&st_lock);
     int i = 0;
@@ -491,7 +514,7 @@ static int request_send(uint32_t reqid, const void *in, uint32_t inlen, void *ou
     uint32_t id = pend[i].id;
     pthread_mutex_unlock(&st_lock);
 
-    int r = send_frame(reqid, id, in, inlen);
+    int r = frame ? frame_send(frame, reqid, id, inlen) : send_frame(reqid, id, in, inlen);
     if (r) {
         pthread_mutex_lock(&st_lock);
         pend[i].used = 0;
@@ -500,6 +523,11 @@ static int request_send(uint32_t reqid, const void *in, uint32_t inlen, void *ou
         return r;
     }
     return i;
+}
+
+static int request_send(uint32_t reqid, const void *in, uint32_t inlen, void *out, uint32_t cap,
+                        uint32_t key, int is_write) {
+    return request_post(reqid, in, inlen, NULL, out, cap, key, is_write);
 }
 
 // Wait for the reply to what request_send() sent, until *dl, keeping its
@@ -752,6 +780,8 @@ API int bb_socket_open(bb_dev_handle_t *dev, int slot, uint32_t port, uint32_t f
     pthread_mutex_init(&s->rd, NULL);
     pthread_mutex_init(&s->wm, NULL);
     s->resync_hdr = UINT64_MAX;
+    s->wframe = malloc(frame_len(8 + WRITE_MAX));
+    if (!s->wframe) return -1;
     // The socket's own file on arlink.ko, attached before the open so that
     // none of its data goes the other way. Anything else: the ring.
     if (!nofast) {
@@ -781,7 +811,11 @@ API int bb_socket_open(bb_dev_handle_t *dev, int slot, uint32_t port, uint32_t f
         // Room for bursts: the client reads in its own time, the chip does not wait.
         cap = rx * 4 > (1u << 16) ? rx * 4 : (1u << 16);
         ring = malloc(cap);
-        if (!ring) return -1;
+        if (!ring) {
+            free(s->wframe);
+            s->wframe = NULL;
+            return -1;
+        }
         s->ring = ring;
         s->cap = cap;
     }
@@ -817,6 +851,10 @@ API int bb_socket_open(bb_dev_handle_t *dev, int slot, uint32_t port, uint32_t f
             free(s->stage);
             s->stage = NULL;
         }
+        pthread_mutex_lock(&s->wm);
+        free(s->wframe);
+        s->wframe = NULL;
+        pthread_mutex_unlock(&s->wm);
         return r ? r : (sta < 0 ? sta : -1);
     }
     if (s->sfd >= 0)
@@ -931,15 +969,17 @@ API int bb_socket_read(int sockfd, void *buf, uint32_t len, int timeout_ms) {
 
 // Send one write of len (<= WRITE_MAX) data bytes, header off (the data bytes
 // written to the socket before these, 64 bits), without waiting for the reply.
+// Header and data go straight into the socket's frame buffer, which is free
+// again once the frame is on the device: no copy in between and no
+// allocation, hundreds of times a second on the air unit. Under wm, which
+// makes us its only user.
 static int write_send(struct sock *s, uint64_t off, const void *buf, uint32_t len) {
-    uint8_t *p = malloc(8 + len);
-    if (!p) return -ENOMEM;
-    for (int k = 0; k < 8; k++) p[k] = (uint8_t)(off >> (8 * k));
-    memcpy(p + 8, buf, len);
+    uint8_t *p = s->wframe;
+    if (!p) return -EBADF;                       // closed under us
+    for (int k = 0; k < 8; k++) p[18 + k] = (uint8_t)(off >> (8 * k));
+    memcpy(p + 18 + 8, buf, len);
     uint32_t key = sock_key(SO_WRITE, s->slot, s->port);
-    int i = request_send((uint32_t)DOM_SOCKET << 24 | key, p, 8 + len, NULL, 0, key, 1);
-    free(p);
-    return i;
+    return request_post((uint32_t)DOM_SOCKET << 24 | key, NULL, 8 + len, p, NULL, 0, key, 1);
 }
 
 // Up to len bytes of buf as writes back to back, as the socket's batch (it has
@@ -1111,6 +1151,8 @@ API int bb_socket_close(int sockfd) {
     struct sock *s = &socks[sockfd];
     pthread_mutex_lock(&s->wm);
     batch_flush(sockfd, 200);                    // replies still due: their slots back
+    free(s->wframe);                             // a writer still waiting for wm finds none
+    s->wframe = NULL;
     pthread_mutex_unlock(&s->wm);
     uint32_t key = sock_key(SO_CLOSE, s->slot, s->port);
     int32_t sta = 0;
