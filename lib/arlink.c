@@ -660,10 +660,12 @@ API int bb_host_connect(bb_host_t **phost, const char *addr, int port) {
     hb_started = 1;
 
     // The firmware log on, and every event subscribed (the chip refuses
-    // event 4; the daemon skips 5).
+    // event 4; the daemon skips 5). 14 and 15 are Open8030's (TX power
+    // changes, the distance pushed); stock firmware refuses them, as it
+    // does 4.
     static const uint8_t zero4[4];
     send_frame((uint32_t)DOM_DBG << 24, 0, zero4, 4);
-    for (int ev = 13; ev >= 0; ev--) {
+    for (int ev = 15; ev >= 0; ev--) {
         if (ev == 5) continue;
         send_frame((uint32_t)DOM_CB << 24 | 0x010000 | ev, 0, NULL, 0);
         usleep(2000);
@@ -739,6 +741,11 @@ API int bb_ioctl_ex(bb_dev_handle_t *dev, uint32_t request_code, const void *in,
         events[e->event].cb_len = NULL;
         events[e->event].user = e->user;
         pthread_mutex_unlock(&st_lock);
+        // The chip's subscription again, now that someone listens: Open8030
+        // answers one to its event 14 with the state as it is, which went
+        // nowhere at connect (no callback yet). Stock takes it as the same
+        // subscription again.
+        if (e->callback) send_frame((uint32_t)DOM_CB << 24 | 0x010000 | (uint32_t)e->event, 0, NULL, 0);
         return 0;
     }
     int outsz;
